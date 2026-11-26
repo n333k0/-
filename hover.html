@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>Hover</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; color: #777; font: 14px/1.4 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" muted loop playsinline autoplay preload="auto" crossorigin="anonymous"></video>
+<div id="err">This needs WebGL2 with float render targets.</div>
+
+<script>
+(() => {
+'use strict';
+
+// ───────────────────────── settings ─────────────────────────
+const CFG = {
+  VIDEO_SRC: new URLSearchParams(location.search).get('src') || 'video.mp4',
+
+  SIM_RES: 224,              // velocity / pressure grid
+  INK_RES: 448,              // ink grid
+  PRESSURE_ITERATIONS: 14,   // pressure is cleared every frame
+  SPRING_STIFFNESS: 30,      // 1/s, critically damped
+  SPLAT_RADIUS: 0.022,       // fraction of screen height
+  SPLAT_FORCE: 6400,         // velocity = (move px / screen size) * this
+  INK_PER_FRAME: 1,
+  INK_CAP: 4,
+  INK_FADE: 0.986,           // per frame
+  VELOCITY_FADE: 0.966,      // per frame
+  INK_BLUR_PASSES: 2,
+  INK_BLUR_RADIUS: 10,       // texels at INK_RES
+  REVEAL: 0.1,               // ink level where black gives way to video
+
+  GLASS_BAND: 130,           // px inward from the stroke edge
+  GLASS_REFRACT: 46,         // px of lens displacement at the edge
+  GLASS_BLUR: 7,             // px blur radius at the edge
+  GLASS_SPLIT: 0.10,         // chromatic split, fraction of displacement
+  GLOW: 0.22,                // glow strength outside the edge
+  MAX_DPR: 2,
+};
+
+const canvas = document.getElementById('c');
+const video = document.getElementById('v');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+if (!gl || !(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) {
+  document.getElementById('err').style.display = 'grid';
+  return;
+}
+
+// ───────────────────────── shaders ─────────────────────────
+const VERT = `#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const HEAD = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 vUv;
+out vec4 o;
+`;
+
+// Capsule from A to B (screen px, y up) added onto the target, with a cap.
+const SPLAT = HEAD + `
+uniform sampler2D uTarget;
+uniform vec2 uScreen, uA, uB;
+uniform float uRadius, uCap;
+uniform vec3 uValue;
+void main() {
+  vec2 p = vUv * uScreen;
+  vec2 pa = p - uA, ba = uB - uA;
+  float t = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  float d = length(pa - ba * t);
+  float w = 1.0 - smoothstep(0.0, uRadius, d);
+  vec3 base = texture(uTarget, vUv).xyz;
+  o = vec4(min(base + uValue * w, vec3(uCap)), 1.0);
+}`;
+
+// Velocity is in sim texels per frame; dt is in frames.
+const ADVECT = HEAD + `
+uniform sampler2D uVelocity, uSource;
+uniform vec2 uSimTexel;
+uniform float uDt, uFade;
+void main() {
+  vec2 coord = vUv - uDt * texture(uVelocity, vUv).xy * uSimTexel;
+  o = uFade * texture(uSource, coord);
+}`;
+
+const DIVERGENCE = HEAD + `
+uniform sampler2D uVelocity;
+uniform vec2 uTexel;
+void main() {
+  vec2 C = texture(uVelocity, vUv).xy;
+  vec2 l = vUv - vec2(uTexel.x, 0.0), r = vUv + vec2(uTexel.x, 0.0);
+  vec2 b = vUv - vec2(0.0, uTexel.y), t = vUv + vec2(0.0, uTexel.y);
+  float L = texture(uVelocity, l).x, R = texture(uVelocity, r).x;
+  float B = texture(uVelocity, b).y, T = texture(uVelocity, t).y;
+  if (l.x < 0.0) L = -C.x;
+  if (r.x > 1.0) R = -C.x;
+  if (b.y < 0.0) B = -C.y;
+  if (t.y > 1.0) T = -C.y;
+  o = vec4(0.5 * (R - L + T - B), 0.0, 0.0, 1.0);
+}`;
+
+const PRESSURE = HEAD + `
+uniform sampler2D uPressure, uDivergence;
+uniform vec2 uTexel;
+void main() {
+  float L = texture(uPressure, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture(uPressure, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture(uPressure, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture(uPressure, vUv + vec2(0.0, uTexel.y)).x;
+  float div = texture(uDivergence, vUv).x;
+  o = vec4((L + R + B + T - div) * 0.25, 0.0, 0.0, 1.0);
+}`;
+
+const GRADIENT = HEAD + `
+uniform sampler2D uPressure, uVelocity;
+uniform vec2 uTexel;
+void main() {
+  float L = texture(uPressure, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture(uPressure, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture(uPressure, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture(uPressure, vUv + vec2(0.0, uTexel.y)).x;
+  vec2 v = texture(uVelocity, vUv).xy - vec2(R - L, T - B);
+  o = vec4(v, 0.0, 1.0);
+}`;
+
+// Separable gaussian, radius in texels.
+const INK_BLUR = HEAD + `
+uniform sampler2D uSource;
+uniform vec2 uDir;      // one texel along the blur axis
+uniform float uRadius;
+void main() {
+  float sigma = uRadius * 0.4, sum = 0.0, wsum = 0.0;
+  for (float i = -uRadius; i <= uRadius; i += 1.0) {
+    float w = exp(-0.5 * i * i / (sigma * sigma));
+    sum += w * texture(uSource, vUv + uDir * i).x;
+    wsum += w;
+  }
+  o = vec4(sum / wsum, 0.0, 0.0, 1.0);
+}`;
+
+// Wide compact-support blur of the reveal mask: builds the glass "height" field.
+const BAND_BLUR = HEAD + `
+uniform sampler2D uSource;
+uniform vec2 uStep;     // uv step per tap
+uniform float uMask, uReveal;
+void main() {
+  float sum = 0.0, wsum = 0.0;
+  for (float i = -8.0; i <= 8.0; i += 1.0) {
+    float x = i / 8.5, w = (1.0 - x * x); w *= w;
+    float s = texture(uSource, vUv + uStep * i).x;
+    if (uMask > 0.5) s = smoothstep(uReveal * 0.3, uReveal * 1.7, s);
+    sum += w * s; wsum += w;
+  }
+  o = vec4(sum / wsum, 0.0, 0.0, 1.0);
+}`;
+
+// Height + its gradient per screen px.
+const BAND_GRAD = HEAD + `
+uniform sampler2D uSource;
+uniform vec2 uTexel, uTexelPx;   // texel in uv, texel in screen px
+void main() {
+  float h = texture(uSource, vUv).x;
+  float L = texture(uSource, vUv - vec2(uTexel.x, 0.0)).x;
+  float R = texture(uSource, vUv + vec2(uTexel.x, 0.0)).x;
+  float B = texture(uSource, vUv - vec2(0.0, uTexel.y)).x;
+  float T = texture(uSource, vUv + vec2(0.0, uTexel.y)).x;
+  o = vec4(h, vec2(R - L, T - B) * 0.5 / uTexelPx, 1.0);
+}`;
+
+const COMPOSITE = HEAD + `
+uniform sampler2D uInk, uBand, uVideo;
+uniform vec2 uScreen, uCover, uInkSize, uBandSize;
+uniform float uReveal, uBandPx, uRefract, uBlur, uSplit, uGlow, uLodScale;
+
+vec4 cubic(float v) {
+  vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v;
+  vec4 s = n * n * n;
+  float x = s.x, y = s.y - 4.0 * s.x, z = s.z - 4.0 * s.y + 6.0 * s.x;
+  return vec4(x, y, z, 6.0 - x - y - z) / 6.0;
+}
+vec4 bicubic(sampler2D tex, vec2 uv, vec2 size) {
+  vec2 tc = uv * size - 0.5;
+  vec2 f = fract(tc); tc -= f;
+  vec4 xc = cubic(f.x), yc = cubic(f.y);
+  vec4 c = tc.xxyy + vec2(-0.5, 1.5).xyxy;
+  vec4 s = vec4(xc.xz + xc.yw, yc.xz + yc.yw);
+  vec4 off = (c + vec4(xc.yw, yc.yw) / s) / size.xxyy;
+  float sx = s.x / (s.x + s.y), sy = s.z / (s.z + s.w);
+  return mix(mix(texture(tex, off.yw), texture(tex, off.xw), sx),
+             mix(texture(tex, off.yz), texture(tex, off.xz), sx), sy);
+}
+vec2 vuv(vec2 px) { return (px / uScreen - 0.5) * uCover + 0.5; }
+
+const vec2 DISC[8] = vec2[8](
+  vec2( 0.000,  0.000), vec2( 0.527,  0.085), vec2(-0.040,  0.536), vec2(-0.670, -0.179),
+  vec2(-0.419, -0.616), vec2( 0.440, -0.639), vec2( 0.874, -0.283), vec2(-0.757,  0.349));
+
+void main() {
+  vec2 px = vUv * uScreen;
+  float ink = bicubic(uInk, vUv, uInkSize).x;
+  float a = smoothstep(uReveal * 0.3, uReveal * 1.7, ink);
+
+  vec4 band = bicubic(uBand, vUv, uBandSize);
+  float h = band.x;
+  vec2 g = band.yz * uBandPx / 1.43;          // ~1 at a straight edge, 0 past the band
+  float gl = length(g);
+  float m = min(gl, 1.0);
+  vec2 off = g * (m / max(gl, 1e-5)) * uRefract;  // lens: pull the image toward the edge
+
+  vec3 col = vec3(0.0);
+  if (a > 0.001) {
+    if (m < 0.004) {
+      col = texture(uVideo, vuv(px)).rgb;
+    } else {
+      float r = uBlur * m;
+      float bias = log2(1.0 + r * uLodScale);
+      for (int i = 0; i < 8; i++) {
+        vec2 p = px + DISC[i] * r;
+        col.r += texture(uVideo, vuv(p + off * (1.0 + uSplit)), bias).r;
+        col.g += texture(uVideo, vuv(p + off), bias).g;
+        col.b += texture(uVideo, vuv(p + off * (1.0 - uSplit)), bias).b;
+      }
+      col /= 8.0;
+      col += m * m * 0.045;
+    }
+  }
+
+  // faint light spilling onto the black
+  vec3 glow = vec3(0.0);
+  if (a < 0.999 && h > 0.001) {
+    vec2 q = px + off * 1.5;
+    float e = 24.0;
+    glow = 0.25 * (textureLod(uVideo, vuv(q + vec2( e,  e)), 6.0).rgb + textureLod(uVideo, vuv(q + vec2(-e,  e)), 6.0).rgb +
+                   textureLod(uVideo, vuv(q + vec2( e, -e)), 6.0).rgb + textureLod(uVideo, vuv(q + vec2(-e, -e)), 6.0).rgb);
+    float k = smoothstep(0.0, 0.5, h);
+    glow = (glow + 0.04) * uGlow * k * k;
+  }
+
+  o = vec4(mix(glow, col, a), 1.0);
+}`;
+
+// ───────────────────────── gl helpers ─────────────────────────
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const vs = compile(gl.VERTEX_SHADER, VERT);
+function program(fragSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, vs);
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fragSrc));
+  gl.bindAttribLocation(p, 0, 'aPos');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name;
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+const P = {
+  splat: program(SPLAT), advect: program(ADVECT), divergence: program(DIVERGENCE),
+  pressure: program(PRESSURE), gradient: program(GRADIENT), inkBlur: program(INK_BLUR),
+  bandBlur: program(BAND_BLUR), bandGrad: program(BAND_GRAD), composite: program(COMPOSITE),
+};
+
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+gl.disable(gl.BLEND);
+
+function target(size, internal, format) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, size, size, 0, format, gl.HALF_FLOAT, null);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  return { tex, fbo, size };
+}
+function pair(size, internal, format) {
+  return {
+    read: target(size, internal, format), write: target(size, internal, format),
+    swap() { const t = this.read; this.read = this.write; this.write = t; },
+  };
+}
+const S = CFG.SIM_RES, I = CFG.INK_RES;
+const velocity = pair(S, gl.RG16F, gl.RG);
+const pressure = pair(S, gl.R16F, gl.RED);
+const divergence = target(S, gl.R16F, gl.RED);
+const ink = pair(I, gl.R16F, gl.RED);
+const inkBlur = pair(I, gl.R16F, gl.RED);
+const band = pair(S, gl.R16F, gl.RED);
+const bandGrad = target(S, gl.RGBA16F, gl.RGBA);
+
+let unit = 0;
+function use(prog) { gl.useProgram(prog.p); unit = 0; return prog.u; }
+function bind(loc, tex) {
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(loc, unit++);
+}
+function draw(dst) {
+  if (dst) { gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo); gl.viewport(0, 0, dst.size, dst.size); }
+  else { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ───────────────────────── video ─────────────────────────
+const videoTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, videoTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+
+let media = { w: 1, h: 1 };
+let videoFailed = false, frameReady = false, lastVideoTime = -1;
+const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+if (hasRVFC) {
+  const onFrame = () => { frameReady = true; video.requestVideoFrameCallback(onFrame); };
+  video.requestVideoFrameCallback(onFrame);
+}
+video.addEventListener('error', () => { videoFailed = true; console.warn('Could not load ' + CFG.VIDEO_SRC + ' — showing a placeholder.'); });
+video.src = CFG.VIDEO_SRC;
+const tryPlay = () => { if (video.paused && !videoFailed) video.play().catch(() => {}); };
+tryPlay();
+addEventListener('pointerdown', tryPlay);
+addEventListener('pointermove', tryPlay, { once: true });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tryPlay(); });
+
+// Placeholder used only when the video file cannot be loaded.
+let ph = null;
+function placeholder(t) {
+  if (!ph) { ph = document.createElement('canvas'); ph.width = 640; ph.height = 360; ph.ctx = ph.getContext('2d'); }
+  const c = ph.ctx, w = ph.width, h = ph.height;
+  c.globalCompositeOperation = 'source-over';
+  c.fillStyle = '#0b1026'; c.fillRect(0, 0, w, h);
+  c.globalCompositeOperation = 'lighter';
+  const blobs = [['#ff5a3c', 0.31, 0.23, 0], ['#2f7bff', 0.19, 0.37, 2], ['#ffd166', 0.27, 0.17, 4], ['#18c29c', 0.13, 0.29, 1]];
+  for (const [color, fx, fy, ph0] of blobs) {
+    const x = w * (0.5 + 0.4 * Math.sin(t * fx + ph0)), y = h * (0.5 + 0.4 * Math.cos(t * fy + ph0 * 1.7));
+    const grad = c.createRadialGradient(x, y, 0, x, y, w * 0.45);
+    grad.addColorStop(0, color); grad.addColorStop(1, 'rgba(0,0,0,0)');
+    c.fillStyle = grad; c.fillRect(0, 0, w, h);
+  }
+  c.globalCompositeOperation = 'source-over';
+  c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 1;
+  for (let x = (t * 12) % 40; x < w; x += 40) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, h); c.stroke(); }
+  for (let y = 0; y < h; y += 40) { c.beginPath(); c.moveTo(0, y); c.lineTo(w, y); c.stroke(); }
+  return ph;
+}
+
+function uploadVideo(now) {
+  let src = null;
+  if (videoFailed) {
+    src = placeholder(now / 1000);
+    media = { w: src.width, h: src.height };
+  } else if (video.readyState >= 2 && video.videoWidth) {
+    const fresh = hasRVFC ? frameReady : video.currentTime !== lastVideoTime;
+    if (fresh) { src = video; media = { w: video.videoWidth, h: video.videoHeight }; frameReady = false; lastVideoTime = video.currentTime; }
+  }
+  if (!src) return;
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, videoTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  try {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  } catch (e) { videoFailed = true; }
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+}
+
+// ───────────────────────── pointer + brush ─────────────────────────
+let W = 1, H = 1;
+function resize() {
+  W = Math.max(1, innerWidth); H = Math.max(1, innerHeight);
+  const dpr = Math.min(devicePixelRatio || 1, CFG.MAX_DPR);
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+}
+addEventListener('resize', resize);
+resize();
+
+const pointer = { x: 0, y: 0, inside: false };
+const brush = { x: 0, y: 0, vx: 0, vy: 0, live: false };
+function onMove(e) { pointer.x = e.clientX; pointer.y = e.clientY; pointer.inside = true; }
+addEventListener('pointermove', onMove);
+addEventListener('pointerdown', onMove);
+document.documentElement.addEventListener('pointerleave', () => { pointer.inside = false; });
+addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') pointer.inside = false; });
+addEventListener('pointercancel', () => { pointer.inside = false; });
+addEventListener('blur', () => { pointer.inside = false; });
+
+// Exact critically damped spring step (omega in 1/s, dt in seconds).
+function spring(pos, vel, goal, omega, dt) {
+  const d = pos - goal, t = (vel + omega * d) * dt, e = Math.exp(-omega * dt);
+  return [goal + (d + t) * e, (vel - omega * t) * e];
+}
+
+// ───────────────────────── frame ─────────────────────────
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const seconds = Math.min((now - last) / 1000, 1 / 15);
+  last = now;
+  if (seconds <= 0) return;
+  const dt = seconds * 60;                       // time step in frames
+  const simTexel = 1 / S;
+  let u;
+
+  // brush follows the cursor
+  let paint = false, ax = 0, ay = 0;
+  if (pointer.inside && !brush.live) {
+    brush.x = pointer.x; brush.y = pointer.y; brush.vx = brush.vy = 0; brush.live = true;
+  }
+  if (brush.live) {
+    ax = brush.x; ay = brush.y;
+    [brush.x, brush.vx] = spring(brush.x, brush.vx, pointer.x, CFG.SPRING_STIFFNESS, seconds);
+    [brush.y, brush.vy] = spring(brush.y, brush.vy, pointer.y, CFG.SPRING_STIFFNESS, seconds);
+    paint = true;
+    if (!pointer.inside && Math.hypot(brush.x - pointer.x, brush.y - pointer.y) < 0.5) brush.live = false;
+  }
+
+  if (paint) {
+    const radius = CFG.SPLAT_RADIUS * H;
+    const mx = brush.x - ax, my = brush.y - ay;
+    const splat = (dst, value, cap) => {
+      u = use(P.splat);
+      bind(u.uTarget, dst.read.tex);
+      gl.uniform2f(u.uScreen, W, H);
+      gl.uniform2f(u.uA, ax, H - ay);
+      gl.uniform2f(u.uB, brush.x, H - brush.y);
+      gl.uniform1f(u.uRadius, radius);
+      gl.uniform1f(u.uCap, cap);
+      gl.uniform3f(u.uValue, value[0], value[1], 0);
+      draw(dst.write); dst.swap();
+    };
+    if (mx !== 0 || my !== 0) splat(velocity, [mx / W * CFG.SPLAT_FORCE, -my / H * CFG.SPLAT_FORCE], 1e6);
+    splat(ink, [CFG.INK_PER_FRAME * dt, 0], CFG.INK_CAP);
+  }
+
+  // projection: divergence → pressure (from zero) → subtract gradient
+  u = use(P.divergence);
+  bind(u.uVelocity, velocity.read.tex);
+  gl.uniform2f(u.uTexel, simTexel, simTexel);
+  draw(divergence);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pressure.read.fbo);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  u = use(P.pressure);
+  gl.uniform2f(u.uTexel, simTexel, simTexel);
+  for (let i = 0; i < CFG.PRESSURE_ITERATIONS; i++) {
+    unit = 0;
+    bind(u.uPressure, pressure.read.tex);
+    bind(u.uDivergence, divergence.tex);
+    draw(pressure.write); pressure.swap();
+  }
+
+  u = use(P.gradient);
+  bind(u.uPressure, pressure.read.tex);
+  bind(u.uVelocity, velocity.read.tex);
+  gl.uniform2f(u.uTexel, simTexel, simTexel);
+  draw(velocity.write); velocity.swap();
+
+  // advection + fade
+  u = use(P.advect);
+  gl.uniform2f(u.uSimTexel, simTexel, simTexel);
+  gl.uniform1f(u.uDt, dt);
+  bind(u.uVelocity, velocity.read.tex);
+  bind(u.uSource, velocity.read.tex);
+  gl.uniform1f(u.uFade, Math.pow(CFG.VELOCITY_FADE, dt));
+  draw(velocity.write); velocity.swap();
+
+  unit = 0;
+  bind(u.uVelocity, velocity.read.tex);
+  bind(u.uSource, ink.read.tex);
+  gl.uniform1f(u.uFade, Math.pow(CFG.INK_FADE, dt));
+  draw(ink.write); ink.swap();
+
+  // edges: blur the ink
+  u = use(P.inkBlur);
+  gl.uniform1f(u.uRadius, CFG.INK_BLUR_RADIUS);
+  let src = ink.read;
+  for (let i = 0; i < CFG.INK_BLUR_PASSES; i++) {
+    unit = 0; bind(u.uSource, src.tex); gl.uniform2f(u.uDir, 1 / I, 0); draw(inkBlur.write); inkBlur.swap();
+    unit = 0; bind(u.uSource, inkBlur.read.tex); gl.uniform2f(u.uDir, 0, 1 / I); draw(inkBlur.write); inkBlur.swap();
+    src = inkBlur.read;
+  }
+
+  // glass band: mask blurred to a 130px-wide ramp, then its gradient
+  u = use(P.bandBlur);
+  gl.uniform1f(u.uReveal, CFG.REVEAL);
+  const step = CFG.GLASS_BAND / 2 / 8.5;         // px per tap, two passes add up to the band
+  src = inkBlur.read;
+  for (let i = 0; i < 2; i++) {
+    unit = 0; bind(u.uSource, src.tex); gl.uniform1f(u.uMask, i === 0 ? 1 : 0); gl.uniform2f(u.uStep, step / W, 0); draw(band.write); band.swap();
+    unit = 0; bind(u.uSource, band.read.tex); gl.uniform1f(u.uMask, 0); gl.uniform2f(u.uStep, 0, step / H); draw(band.write); band.swap();
+    src = band.read;
+  }
+  u = use(P.bandGrad);
+  bind(u.uSource, band.read.tex);
+  gl.uniform2f(u.uTexel, simTexel, simTexel);
+  gl.uniform2f(u.uTexelPx, W / S, H / S);
+  draw(bandGrad);
+
+  // composite
+  uploadVideo(now);
+  const sa = W / H, va = media.w / media.h;
+  const coverScale = Math.max(W / media.w, H / media.h);   // screen px per video px
+  u = use(P.composite);
+  bind(u.uInk, inkBlur.read.tex);
+  bind(u.uBand, bandGrad.tex);
+  bind(u.uVideo, videoTex);
+  gl.uniform2f(u.uScreen, W, H);
+  gl.uniform2f(u.uCover, Math.min(1, sa / va), Math.min(1, va / sa));
+  gl.uniform2f(u.uInkSize, I, I);
+  gl.uniform2f(u.uBandSize, S, S);
+  gl.uniform1f(u.uReveal, CFG.REVEAL);
+  gl.uniform1f(u.uBandPx, CFG.GLASS_BAND);
+  gl.uniform1f(u.uRefract, CFG.GLASS_REFRACT);
+  gl.uniform1f(u.uBlur, CFG.GLASS_BLUR);
+  gl.uniform1f(u.uSplit, CFG.GLASS_SPLIT);
+  gl.uniform1f(u.uGlow, CFG.GLOW);
+  gl.uniform1f(u.uLodScale, 0.6 / coverScale);
+  draw(null);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
